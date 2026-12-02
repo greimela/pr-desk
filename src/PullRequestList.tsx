@@ -3,7 +3,7 @@ import { age, approvalState, isAllGreen, isStale, type StackNode } from "./domai
 import { BranchName } from "./BranchName";
 import { MergeButton } from "./MergeButton";
 import type { PullRequest } from "./types";
-import { Badge, PullRequestStateIcon, SafeLink, ReviewSummary } from "./ui";
+import { Avatar, Badge, PullRequestStateIcon, SafeLink, ReviewSummary } from "./ui";
 
 const columns = { checks: "w-[200px]", review: "w-[150px]", threads: "w-[110px]" };
 /** Section title on a full-width divider, with the column labels aligned to the rows below. */
@@ -124,7 +124,10 @@ function PullRequestRow({
             {age(p.updatedAt)}
           </span>
           {reviewing ? (
-            <span>@{p.author?.login || "unknown"}</span>
+            <span className="inline-flex items-center gap-1">
+              {p.author && <Avatar login={p.author.login} />}
+              {p.author?.login || "unknown"}
+            </span>
           ) : (
             <BranchName key={p.headRefName} name={p.headRefName} iconOnly />
           )}

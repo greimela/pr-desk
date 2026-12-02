@@ -41,6 +41,20 @@ export function SafeLink({ url, children }: { url?: string; children: ReactNode 
     <>{children}</>
   );
 }
+/** GitHub profile picture; decorative, so show the login next to it. */
+export function Avatar({ login }: { login: string }) {
+  return (
+    <img
+      src={`https://avatars.githubusercontent.com/${encodeURIComponent(login)}?s=40`}
+      alt=""
+      width={16}
+      height={16}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      className="size-4 shrink-0 rounded-full bg-[#eef1eb]"
+    />
+  );
+}
 export const metaClass = "mt-2 flex flex-wrap items-center gap-[9px] text-xs text-[#7b8578]";
 export const smallClass = "mt-[7px] text-xs text-[#7b8578]";
 export function ReviewSummary({ pr }: { pr: PullRequest }) {
