@@ -329,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
     self.send_error(404,'Frontend unavailable; run pnpm install and pnpm build' if path=='/' else 'Not found'); return
    body=file.read_bytes()
    content=mimetypes.guess_type(file.name)[0] or 'application/octet-stream'
-  self.send_response(200); self.send_header('Content-Type',content+'; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body)
+  self.send_response(200); self.send_header('Content-Type',content+'; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Content-Security-Policy',"default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: https://avatars.githubusercontent.com; connect-src 'self'; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(body)
  def do_POST(self):
   if self.path not in ('/api/refresh','/api/checks/retry','/api/pulls/merge') or self.headers.get('Origin') not in (f'http://127.0.0.1:{PORT}',f'http://localhost:{PORT}') or self.headers.get('Host') not in (f'127.0.0.1:{PORT}',f'localhost:{PORT}'):
    self.send_error(403);return
