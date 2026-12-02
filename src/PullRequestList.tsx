@@ -91,9 +91,10 @@ function PullRequestRow({
   const humans = p.unresolved.filter((t) => t.kind === "human").length;
   const bots = p.unresolved.length - humans;
   const stale = isStale(p.updatedAt);
+  const conflicting = p.mergeable === "CONFLICTING";
   return (
     <article
-      className={`flex cursor-pointer items-center gap-4 rounded-[10px] border px-5 py-2.5 max-[1100px]:flex-wrap ${isAllGreen(p) ? "border-[#bcd8ae] bg-[#f1f8ec] hover:border-[#8fbb7c]" : p.failed ? "border-[#f0cfc6] bg-[#fdf3f0] hover:border-[#e0a596]" : "border-[#dce2d8] bg-white hover:border-[#a9bba0]"}`}
+      className={`flex cursor-pointer items-center gap-4 rounded-[10px] border px-5 py-2.5 max-[1100px]:flex-wrap ${isAllGreen(p) ? "border-[#bcd8ae] bg-[#f1f8ec] hover:border-[#8fbb7c]" : p.failed || conflicting ? "border-[#f0cfc6] bg-[#fdf3f0] hover:border-[#e0a596]" : "border-[#dce2d8] bg-white hover:border-[#a9bba0]"}`}
       tabIndex={0}
       role="button"
       aria-label={`Details for ${p.repo} PR ${p.number}: ${p.title}`}
@@ -132,11 +133,15 @@ function PullRequestRow({
             <BranchName key={p.headRefName} name={p.headRefName} iconOnly />
           )}
           {p.rereview && <Badge tone="blue">Re-review</Badge>}
-          {p.mergeable === "CONFLICTING" && <Badge tone="red">Conflict</Badge>}
           {!reviewing && isAllGreen(p) && <MergeButton pr={p} />}
         </div>
       </div>
-      <div className={`flex ${columns.checks} shrink-0 items-center gap-[5px]`}>
+      <div className={`flex ${columns.checks} shrink-0 flex-wrap items-center gap-[5px]`}>
+        {conflicting && (
+          <span title="Conflicts with the base branch">
+            <Badge tone="red">Conflict</Badge>
+          </span>
+        )}
         {p.failed > 0 && (
           <span title={`${p.failed} failed`}>
             <Badge tone="red">✕ {p.failed}</Badge>
