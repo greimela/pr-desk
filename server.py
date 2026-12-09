@@ -45,7 +45,7 @@ CACHE={'data':None,'error':None,'refreshing':False,'rateLimitedUntil':None}
 LOCK=threading.Lock()
 # Set by any GitHub call that hits a rate limit during the current refresh.
 RATE_LIMITED=threading.Event()
-# Ready-for-review lists, default-branch audits and discovery change slowly; refresh them less often.
+# Ready-for-review lists and default-branch audits change slowly; refresh them less often.
 SLOW_SECONDS=900
 LAST_FULL=0
 BACKOFF=0
@@ -58,20 +58,43 @@ def run(args,cwd=None):
   raise RuntimeError(p.stderr.strip()[:500] or 'Command failed')
  return p.stdout.strip()
 def gh(*args): return json.loads(run(['gh',*args]))
-def graph(query,**variables):
- args=['api','graphql','-f','query='+query]
- for k,v in variables.items(): args+=['-F',f'{k}={v}']
- x=gh(*args)
- if x.get('errors'):
-  note_rate_limit(str(x['errors']))
-  raise RuntimeError(str(x['errors']))
- return x['data']
+def graph(query,partial=False):
+ """Run a GraphQL query. With partial, top-level fields that failed come back as {alias: message}
+ next to the data instead of failing the whole query."""
+ p=subprocess.run(['gh','api','graphql','-f','query='+query],capture_output=True,text=True,timeout=90)
+ try: x=json.loads(p.stdout)
+ except ValueError: x={}
+ errors=x.get('errors') or []
+ if p.returncode or errors: note_rate_limit(p.stderr+str(errors))
+ if not x.get('data') or errors and not partial:
+  raise RuntimeError(str(errors) if errors else p.stderr.strip()[:500] or 'Command failed')
+ if not partial: return x['data']
+ failed={}
+ for e in errors: failed.setdefault(str((e.get('path') or ['?'])[0]),e.get('message') or str(e))
+ return x['data'],failed
+# Last response and ETag per REST path. GitHub doesn't count 304 Not Modified against the rate limit.
+ETAGS={}
+def rest(path):
+ cached=ETAGS.get(path)
+ args=['gh','api','--include',path]+(['-H','If-None-Match: '+cached[0]] if cached else [])
+ p=subprocess.run(args,capture_output=True,text=True,timeout=90)
+ head,_,body=p.stdout.replace('\r\n','\n').partition('\n\n')
+ status=head.split(' ',2)[1] if head.startswith('HTTP/') else ''
+ if cached and status=='304': return cached[1]
+ if p.returncode:
+  note_rate_limit(p.stderr+body)
+  raise RuntimeError(p.stderr.strip()[:500] or 'Command failed')
+ data=json.loads(body)
+ etag=next((line.split(':',1)[1].strip() for line in head.split('\n') if line.lower().startswith('etag:')),None)
+ if etag: ETAGS[path]=(etag,data)
+ return data
+THREAD_FIELDS='isResolved isOutdated path line comments(first:1) { nodes { body url author { login __typename } } }'
 def discussion(repo,number):
  owner,name=repo.split('/')
  threads=[]; cursor=None
  while True:
   field='after:'+json.dumps(cursor)+',' if cursor else ''
-  q='query { repository(owner:'+json.dumps(owner)+',name:'+json.dumps(name)+') { pullRequest(number:'+str(number)+') { reviewThreads(first:100,'+field+') { pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated path line comments(first:1) { nodes { body url author { login __typename } } } } } } } }'
+  q='query { repository(owner:'+json.dumps(owner)+',name:'+json.dumps(name)+') { pullRequest(number:'+str(number)+') { reviewThreads(first:100,'+field+') { pageInfo { hasNextPage endCursor } nodes { '+THREAD_FIELDS+' } } } } }'
   c=graph(q)['repository']['pullRequest']['reviewThreads']; threads+=c['nodes']
   if not c['pageInfo']['hasNextPage']: break
   cursor=c['pageInfo']['endCursor']
@@ -112,50 +135,155 @@ def merge_pull_request(repo,number):
  if not method: raise ValueError('The repository allows no merge method.')
  run(['gh','pr','merge',str(number),'--repo',repo,method,'--match-head-commit',prs[0]['headRefOid']])
 
-def discover_repositories(login,reviewer=False):
- # review-requested also matches requests made to the user's teams.
- who=['--review-requested',login,'--draft=false'] if reviewer else ['--author',login]
- results=gh('search','prs',*who,'--state','open','--archived=false','--limit','1000','--json','repository')
- return sorted({p['repository']['nameWithOwner'] for p in results if p.get('repository',{}).get('nameWithOwner')})
+# Each refresh polls cheap fields that change whenever a pull request would be shown differently: new
+# commits, comments and reviews move updatedAt, and the counts follow checks and threads. Full details,
+# which cost about one rate-limit point per pull request, are only reloaded when these fields change.
+SEEN_FIELDS=('id number updatedAt headRefOid isDraft state mergeable reviewDecision repository { nameWithOwner } author { __typename }'
+ ' reviewRequests { totalCount } reviewThreads(first:100) { nodes { isResolved } }'
+ ' statusCheckRollup { state contexts { checkRunCountsByState { state count } statusContextCountsByState { state count } } }')
+CHECK_FIELDS=('__typename ... on CheckRun { name status conclusion detailsUrl startedAt completedAt checkSuite { workflowRun { workflow { name } } } }'
+ ' ... on StatusContext { context state targetUrl createdAt }')
+PR_FIELDS=('id number title url isDraft mergeable mergeStateStatus reviewDecision updatedAt createdAt additions deletions changedFiles'
+ ' headRefName headRefOid baseRefName repository { nameWithOwner } author { login __typename } headRepositoryOwner { login } headRepository { name }'
+ ' reviewRequests(first:100) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { name slug } } } }'
+ ' reviews(first:100) { nodes { author { login } state submittedAt body } }'
+ ' comments(first:100) { nodes { author { login } body url createdAt } }'
+ ' reviewThreads(first:100) { pageInfo { hasNextPage } nodes { '+THREAD_FIELDS+' } }'
+ ' statusCheckRollup { contexts(first:100) { nodes { '+CHECK_FIELDS+' } } }')
+OPEN='is:pr is:open archived:false '
 READY_DAYS=7
-def list_prs(repo,login,reviewer=False,ready=False):
- fields='author,headRefOid,number,title,headRefName,headRepositoryOwner,headRepository,baseRefName,reviewDecision,statusCheckRollup,isDraft,mergeable,mergeStateStatus,updatedAt,createdAt,url,additions,deletions,changedFiles,reviewRequests,reviews,comments'
- if ready:
-  # Other people's recently updated PRs that still need a review and weren't requested from the user.
-  since=time.strftime('%Y-%m-%d',time.gmtime(time.time()-READY_DAYS*86400))
-  who=['--search',f'draft:false -author:{login} -review-requested:{login} -review:approved updated:>={since}']
- elif reviewer: who=['--search',f'review-requested:{login} draft:false']
- else: who=['--author',login]
- # GraphQL cost follows the number of PRs requested, not returned: --limit 10000 costs 5 points even
- # for one PR. Start small and only ask for more when a page comes back full.
- limit=30 if ready else 20
- while True:
-  prs=gh('pr','list','--repo',repo,*who,'--state','open','--limit',str(limit),'--json',fields)
-  if ready or len(prs)<limit or limit>=1000: break
-  limit*=5
- if ready: prs=[p for p in prs if not (p.get('author') or {}).get('is_bot')]
- return prs
+READY_LIMIT=30
+# Search is slow and a GraphQL query times out after 10 seconds, so details are loaded by node id.
+DETAIL_BATCH=10
+SCAN_BATCH=5
+# node id -> (seen fields, pull request) as last loaded.
+DETAILS={}
 
-THREAD_FIELDS='isResolved isOutdated path line comments(first:1) { nodes { body url author { login __typename } } }'
-def attach_threads(repo,prs):
- """Load review threads for many PRs in one query per 25 PRs instead of one query per PR."""
+def search(alias,query,first=100,after=None):
+ cursor=',after:'+json.dumps(after) if after else ''
+ return f'{alias}: search(type:ISSUE,first:{first},query:{json.dumps(query)}{cursor}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ ... on PullRequest {{ {SEEN_FIELDS} }} }} }}'
+
+def search_rest(query,page):
+ """Remaining pages of a search; GitHub search stops at 1000 results."""
+ nodes=page['nodes']
+ while page['pageInfo']['hasNextPage'] and len(nodes)<1000:
+  page=graph('query { '+search('page',query,after=page['pageInfo']['endCursor'])+' }')['page']
+  nodes=nodes+page['nodes']
+ return nodes
+
+def deployment(environment,nodes):
+ """Combined state of the latest deployment to an environment.
+ One release deploys several jobs, so all deployments of the newest commit count together."""
+ if not nodes: return None
+ latest=[d for d in nodes if d['commitOid']==nodes[0]['commitOid']]
+ statuses=[d.get('latestStatus') or {'state':'PENDING'} for d in latest]
+ states={s_['state'].lower() for s_ in statuses}
+ state=('failed' if states&{'failure','error'} else 'waiting' if 'waiting' in states
+        else 'in_progress' if states&{'queued','in_progress','pending'} else 'success')
+ run=next((re.sub(r'/job/[0-9]+.*$','',s_['logUrl']) for s_ in statuses if s_.get('logUrl')),None)
+ return {'environment':environment,'state':state,'ref':(nodes[0].get('ref') or {}).get('name') or nodes[0]['commitOid'][:7],'url':run,
+         'createdAt':nodes[0].get('createdAt'),'actor':(nodes[0].get('creator') or {}).get('login'),
+         'updatedAt':max((s_.get('createdAt') or '' for s_ in statuses),default=None)}
+
+def poll(who):
+ """The signed-in login, the user's open pull requests, their review requests and the watched
+ deployments, in one query. A deployment that failed to load is an exception."""
+ mine,requested=OPEN+f'author:{who}',OPEN+f'draft:false review-requested:{who}'
+ parts=['viewer { login }',search('mine',mine),search('requested',requested)]
+ watched=[(repo,envs) for repo,envs in WATCH_DEPLOYMENTS.items() if envs]
+ for i,(repo,envs) in enumerate(watched):
+  owner,name=repo.split('/')
+  fields=' '.join(f'e{j}: deployments(environments:[{json.dumps(env)}],first:10,orderBy:{{field:CREATED_AT,direction:DESC}}) {{ nodes {{ commitOid createdAt creator {{ login }} ref {{ name }} latestStatus {{ state logUrl createdAt }} }} }}' for j,env in enumerate(envs))
+  parts.append(f'd{i}: repository(owner:{json.dumps(owner)},name:{json.dumps(name)}) {{ {fields} }}')
+ data,failed=graph('query { '+' '.join(parts)+' }',partial=True)
+ for key in ('viewer','mine','requested'):
+  if key in failed: raise RuntimeError(failed[key])
+ deployments={}
+ for i,(repo,envs) in enumerate(watched):
+  for j,env in enumerate(envs):
+   if f'd{i}' in failed: deployments[repo,env]=RuntimeError(failed[f'd{i}'])
+   else: deployments[repo,env]=deployment(env,(((data.get(f'd{i}') or {}).get(f'e{j}') or {}).get('nodes')) or [])
+ return data['viewer']['login'],search_rest(mine,data['mine']),search_rest(requested,data['requested']),deployments
+
+def audit_fields(cursor=None):
+ after=',after:'+json.dumps(cursor) if cursor else ''
+ return 'defaultBranchRef { name target { ... on Commit { statusCheckRollup { contexts(first:100'+after+') { pageInfo { hasNextPage endCursor } nodes { '+CHECK_FIELDS+' } } } } } }'
+
+def main_branch_audit(repo,repository=None):
+ """Failing audit checks on the default branch's latest commit, starting from an already loaded first page."""
  owner,name=repo.split('/')
- numbers=sorted({p['number'] for p in prs})
- found={}; errors={}
- for i in range(0,len(numbers),25):
-  chunk=numbers[i:i+25]
-  fields=' '.join(f'p{n}: pullRequest(number:{n}) {{ reviewThreads(first:100) {{ pageInfo {{ hasNextPage }} nodes {{ {THREAD_FIELDS} }} }} }}' for n in chunk)
-  try:
-   data=graph('query { repository(owner:'+json.dumps(owner)+',name:'+json.dumps(name)+') { '+fields+' } }')['repository']
-   for n in chunk:
-    threads=data[f'p{n}']['reviewThreads']
-    found[n]=discussion(repo,n) if threads['pageInfo']['hasNextPage'] else threads['nodes']
-  except Exception as e:
-   for n in chunk: errors[n]=str(e)
- for p in prs:
-  p['threads']=found.get(p['number'],[]); p['discussionError']=errors.get(p['number'])
+ checks=[]; cursor=None; branch=None
+ while True:
+  if repository is None: repository=graph('query { repository(owner:'+json.dumps(owner)+',name:'+json.dumps(name)+') { '+audit_fields(cursor)+' } }')['repository']
+  ref=repository['defaultBranchRef']; repository=None
+  rollup=((ref or {}).get('target') or {}).get('statusCheckRollup')
+  if not rollup: break
+  branch=ref['name']
+  for c in rollup['contexts']['nodes']: checks.append(flatten_check(c))
+  if not rollup['contexts']['pageInfo']['hasNextPage']: break
+  cursor=rollup['contexts']['pageInfo']['endCursor']
+ failures=[{'name':c.get('name') or c.get('context'),'url':c.get('detailsUrl') or c.get('targetUrl')} for c in checks if check_state(c)=='advisory']
+ return {'branch':branch,'failures':failures}
+
+def scan(repos,who):
+ """Others' recently updated pull requests that still need a review and weren't requested from the user,
+ and default-branch audits, SCAN_BATCH repositories per query. A ready list that failed is an exception."""
+ since=time.strftime('%Y-%m-%d',time.gmtime(time.time()-READY_DAYS*86400))
+ ready={}; audits={}
+ for i in range(0,len(repos),SCAN_BATCH):
+  chunk=repos[i:i+SCAN_BATCH]; parts=[]
+  for j,repo in enumerate(chunk):
+   owner,name=repo.split('/')
+   parts.append(search(f'r{j}',f'repo:{repo} {OPEN}draft:false -author:{who} -review-requested:{who} -review:approved updated:>={since}',first=READY_LIMIT))
+   parts.append(f'a{j}: repository(owner:{json.dumps(owner)},name:{json.dumps(name)}) {{ {audit_fields()} }}')
+  try: data,failed=graph('query { '+' '.join(parts)+' }',partial=True)
+  except Exception as e: data,failed={},{f'{k}{j}':str(e) for j in range(len(chunk)) for k in 'ra'}
+  for j,repo in enumerate(chunk):
+   ready[repo]=RuntimeError(failed[f'r{j}']) if f'r{j}' in failed else data[f'r{j}']['nodes']
+   try:
+    if f'a{j}' in failed: raise RuntimeError(failed[f'a{j}'])
+    audits[repo]=main_branch_audit(repo,data[f'a{j}'])
+   except Exception as e: audits[repo]={'branch':None,'failures':[],'error':str(e)}
+ return ready,audits
+
+def flatten_check(c):
+ c['workflowName']=(((c.pop('checkSuite',None) or {}).get('workflowRun') or {}).get('workflow') or {}).get('name') or ''
+ return c
+
+def pull_request(n):
+ """A GraphQL pull request shaped like `gh pr list --json` output."""
+ author=n.get('author')
+ threads=n.pop('reviewThreads')
+ p=dict(n,repo=n.pop('repository')['nameWithOwner'],reviewDecision=n.get('reviewDecision') or '',
+        author=author and {'login':author['login'],'is_bot':author.get('__typename')=='Bot'},
+        reviewRequests=[r['requestedReviewer'] for r in n['reviewRequests']['nodes'] if r.get('requestedReviewer')],
+        reviews=n['reviews']['nodes'],comments=n['comments']['nodes'],
+        statusCheckRollup=[flatten_check(c) for c in (((n.get('statusCheckRollup') or {}).get('contexts') or {}).get('nodes') or [])],
+        threads=threads['nodes'],discussionError=None)
+ if threads['pageInfo']['hasNextPage']:
+  try: p['threads']=discussion(p['repo'],p['number'])
+  except Exception as e: p['discussionError']=str(e)
+ return p
+
+def load_details(seen,reload=False):
+ """Load full details for pull requests that are new or changed since they were last loaded.
+ Returns {node id: error} for the ones that failed; they keep their previous details, if any."""
+ stale=list({n['id']:n for n in seen if reload or DETAILS.get(n['id'],(None,))[0]!=n}.values())
+ def load(batch):
+  nodes=graph('query { nodes(ids:'+json.dumps([n['id'] for n in batch])+') { ... on PullRequest { '+PR_FIELDS+' } } }')['nodes']
+  return [(n,pull_request(node)) for n,node in zip(batch,nodes) if node]
+ errors={}
+ with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+  batches=[(batch,pool.submit(load,batch)) for batch in (stale[i:i+DETAIL_BATCH] for i in range(0,len(stale),DETAIL_BATCH))]
+  for batch,future in batches:
+   try:
+    for n,p in future.result(): DETAILS[n['id']]=(n,p)
+   except Exception as e:
+    for n in batch: errors[n['id']]=str(e)
+ return errors
 
 def finish_prs(repo,login,prs,reviewer=False):
+ prs=[dict(p) for p in prs]
  for p in prs:
   p['repo']=repo
   # Being requested again after reviewing means the author wants a re-review.
@@ -173,71 +301,10 @@ def finish_prs(repo,login,prs,reviewer=False):
   p['pending']=sum(c['category']=='pending' for c in p['checks'])
  return prs
 
-def collect_repository(repo,login,reviewer=False,ready=False):
- prs=list_prs(repo,login,reviewer=reviewer,ready=ready)
- attach_threads(repo,prs)
- return finish_prs(repo,login,prs,reviewer=reviewer)
-
-def main_branch_audit(repo):
- """Failing audit checks on the default branch's latest commit."""
- owner,name=repo.split('/')
- checks=[]; cursor=None; branch=None
- while True:
-  field='after:'+json.dumps(cursor)+',' if cursor else ''
-  q='query { repository(owner:'+json.dumps(owner)+',name:'+json.dumps(name)+') { defaultBranchRef { name target { ... on Commit { statusCheckRollup { contexts(first:100,'+field+') { pageInfo { hasNextPage endCursor } nodes { ... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { workflow { name } } } } ... on StatusContext { context state targetUrl } } } } } } } } }'
-  ref=graph(q)['repository']['defaultBranchRef']
-  rollup=((ref or {}).get('target') or {}).get('statusCheckRollup')
-  if not rollup: break
-  branch=ref['name']
-  for c in rollup['contexts']['nodes']:
-   c['workflowName']=(((c.pop('checkSuite',None) or {}).get('workflowRun') or {}).get('workflow') or {}).get('name')
-   checks.append(c)
-  if not rollup['contexts']['pageInfo']['hasNextPage']: break
-  cursor=rollup['contexts']['pageInfo']['endCursor']
- failures=[{'name':c.get('name') or c.get('context'),'url':c.get('detailsUrl') or c.get('targetUrl')} for c in checks if check_state(c)=='advisory']
- return {'branch':branch,'failures':failures}
-
-def collect_all(repo,login,full=True):
- """Own PRs, review requests and, on full refreshes, ready-for-review PRs and the default-branch audit.
- Slow parts are None when skipped so the caller keeps the previous values."""
- prs=list_prs(repo,login)
- reviews=list_prs(repo,login,reviewer=True)
- ready=list_prs(repo,login,ready=True) if full else None
- if ready is not None:
-  # The search can't exclude team review requests, so drop PRs already listed as requested.
-  requested={p['number'] for p in reviews}
-  ready=[p for p in ready if p['number'] not in requested]
- attach_threads(repo,prs+reviews+(ready or []))
- audit=None
- if full:
-  try: audit=main_branch_audit(repo)
-  except Exception as e: audit={'branch':None,'failures':[],'error':str(e)}
- return finish_prs(repo,login,prs),finish_prs(repo,login,reviews,reviewer=True),ready and finish_prs(repo,login,ready),audit
-
-def recheck_all(repo,login,full=True):
- # Repositories missing from discovery may have been archived since the last refresh.
- if gh('repo','view',repo,'--json','isArchived')['isArchived']: return [],[],None,None
- return collect_all(repo,login,full)
-
-def deployment_status(repo,environment):
- """Combined state of the latest deployment to an environment (REST, not GraphQL).
- One release deploys several jobs, so all deployments of the newest commit count together."""
- deployments=gh('api',f'repos/{repo}/deployments?environment={environment}&per_page=10')
- if not deployments: return None
- latest=[d for d in deployments if d['sha']==deployments[0]['sha']]
- statuses=[(gh('api',f"repos/{repo}/deployments/{d['id']}/statuses?per_page=1") or [{'state':'pending'}])[0] for d in latest]
- states={s_['state'] for s_ in statuses}
- state=('failed' if states&{'failure','error'} else 'waiting' if 'waiting' in states
-        else 'in_progress' if states&{'queued','in_progress','pending'} else 'success')
- run=next((re.sub(r'/job/[0-9]+.*$','',s_.get('log_url') or s_.get('target_url') or '') for s_ in statuses if s_.get('log_url') or s_.get('target_url')),None)
- return {'environment':environment,'state':state,'ref':deployments[0].get('ref'),'url':run,
-         'createdAt':deployments[0].get('created_at'),'actor':(deployments[0].get('creator') or {}).get('login'),
-         'updatedAt':max((s_.get('created_at') or '' for s_ in statuses),default=None)}
-
 def scheduled_run(repo,workflow):
  """Latest finished scheduled run of a workflow (REST, not GraphQL). Schedules only run on the default branch.
  A run being re-run isn't finished, so its failure gives way to the previous run until the retry ends."""
- runs=gh('api',f'repos/{repo}/actions/workflows/{workflow}/runs?event=schedule&status=completed&per_page=1').get('workflow_runs') or []
+ runs=rest(f'repos/{repo}/actions/workflows/{workflow}/runs?event=schedule&status=completed&per_page=1').get('workflow_runs') or []
  if not runs: return None
  latest=runs[0]
  return {'workflow':workflow,'name':latest.get('name') or workflow,'failed':latest.get('conclusion') in ('failure','timed_out','startup_failure'),
@@ -254,6 +321,7 @@ def rate_limit_until():
  return time.time()+min(3600,300*2**(BACKOFF-1))
 
 def refresh(full=False):
+ """full: a manual refresh, which also reloads every pull request's details."""
  global LAST_FULL, BACKOFF
  with LOCK:
   if CACHE['refreshing']: return
@@ -261,44 +329,50 @@ def refresh(full=False):
  RATE_LIMITED.clear()
  started=time.time()
  try:
-  login=AUTHOR or gh('api','user')['login']
+  who=AUTHOR or '@me'
+  viewer,mine,requested,deployments=poll(who)
+  login=AUTHOR or viewer
   with LOCK: previous=CACHE['data']
   old={r['name']:r for r in (previous or {}).get('repositories',[])} if previous and previous['login']==login else {}
+  reload=full
   full=full or not old or started-LAST_FULL>=SLOW_SECONDS
-  if REPOS: repos=REPOS
-  elif full: repos=sorted(set(discover_repositories(login))|set(discover_repositories(login,reviewer=True)))
-  else: repos=sorted(old)
-  discovered=set(repos)
-  if not REPOS: repos=sorted(discovered | old.keys())
+  repo_of=lambda n:n['repository']['nameWithOwner']
+  # Search results can lag behind; the node fields are current.
+  mine=[n for n in mine if n['state']=='OPEN']
+  requested=[n for n in requested if n['state']=='OPEN' and not n['isDraft']]
+  if REPOS: mine,requested=[n for n in mine if repo_of(n) in REPOS],[n for n in requested if repo_of(n) in REPOS]
+  repos=REPOS or sorted({repo_of(n) for n in mine+requested})
+  ready,audits=scan(repos,who) if full else ({},{})
+  asked={n['id'] for n in requested}
+  # The search can't exclude team review requests, so drop PRs already listed as requested.
+  ready={repo:nodes if isinstance(nodes,Exception) else [n for n in nodes if n['state']=='OPEN' and not n['isDraft'] and n['id'] not in asked and (n.get('author') or {}).get('__typename')!='Bot'] for repo,nodes in ready.items()}
+  seen=mine+requested+[n for nodes in ready.values() if isinstance(nodes,list) for n in nodes]
+  failed=load_details(seen,reload)
+  if full:
+   ids={n['id'] for n in seen}
+   for key in [key for key in DETAILS if key not in ids]: del DETAILS[key]
   repositories=[]
-  with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-   futures={repo:pool.submit(collect_all if REPOS or repo in discovered else recheck_all,repo,login,full) for repo in repos}
-   by_future={future:repo for repo,future in futures.items()}
-   for future in concurrent.futures.as_completed(by_future):
-    repo=by_future[future]
-    try:
-     prs,reviews,ready,audit=future.result()
-     if not REPOS and repo not in discovered and not prs and not reviews: continue
-     if ready is None:
-      requested={p['number'] for p in reviews}
-      ready=[p for p in old.get(repo,{}).get('ready',[]) if p['number'] not in requested]
-     if audit is None: audit=old.get(repo,{}).get('mainAudit')
-     deployments=[]
-     for environment in WATCH_DEPLOYMENTS.get(repo,[]):
-      try: status=deployment_status(repo,environment)
-      except Exception: status=next((d for d in old.get(repo,{}).get('deployments',[]) if d['environment']==environment),None)
-      if status: deployments.append(status)
-     scheduled=[]
-     for workflow in WATCH_SCHEDULED_WORKFLOWS.get(repo,[]):
-      try: latest=scheduled_run(repo,workflow)
-      except Exception: latest=next((s_ for s_ in old.get(repo,{}).get('scheduledRuns',[]) if s_['workflow']==workflow),None)
-      if latest: scheduled.append(latest)
-     repositories.append(dict(old.get(repo,{}),name=repo,prs=prs,reviews=reviews,ready=ready,mainAudit=audit,deployments=deployments,scheduledRuns=scheduled,error=None,updatedAt=time.time()))
-    except Exception as e: repositories.append(dict(old.get(repo,{'name':repo,'prs':[],'reviews':[],'ready':[],'updatedAt':None}),error=str(e)))
-    completed={r['name']:r for r in repositories}
-    partial=[completed.get(name,old.get(name,{'name':name,'prs':[],'reviews':[],'ready':[],'error':None,'updatedAt':None})) for name in repos]
-    with LOCK: CACHE.update(data={'login':login,'repositories':partial,'updatedAt':time.time()},error=None)
-  repositories.sort(key=lambda r:r['name'])
+  for repo in repos:
+   prev=old.get(repo,{})
+   lists={key:[n for n in nodes if repo_of(n)==repo] for key,nodes in (('prs',mine),('reviews',requested))}
+   errors=[]
+   if isinstance(ready.get(repo),list): lists['ready']=ready[repo]
+   if isinstance(ready.get(repo),Exception): errors.append(f'Ready for review: {ready[repo]}')
+   missing=[failed[n['id']] for nodes in lists.values() for n in nodes if n['id'] not in DETAILS and n['id'] in failed]
+   if missing: errors.append(f'{len(missing)} pull request(s) could not be loaded: {missing[0]}')
+   shown={key:finish_prs(repo,login,[DETAILS[n['id']][1] for n in nodes if n['id'] in DETAILS],reviewer=key=='reviews') for key,nodes in lists.items()}
+   if 'ready' not in shown: shown['ready']=[p for p in prev.get('ready',[]) if p.get('id') not in asked]
+   deployed=[]
+   for environment in WATCH_DEPLOYMENTS.get(repo,[]):
+    status=deployments.get((repo,environment))
+    if isinstance(status,Exception): status=next((d for d in prev.get('deployments',[]) if d['environment']==environment),None)
+    if status: deployed.append(status)
+   scheduled=[]
+   for workflow in WATCH_SCHEDULED_WORKFLOWS.get(repo,[]):
+    try: latest=scheduled_run(repo,workflow)
+    except Exception: latest=next((s_ for s_ in prev.get('scheduledRuns',[]) if s_['workflow']==workflow),None)
+    if latest: scheduled.append(latest)
+   repositories.append(dict(prev,name=repo,**shown,mainAudit=audits.get(repo) or prev.get('mainAudit'),deployments=deployed,scheduledRuns=scheduled,error='; '.join(errors) or None,updatedAt=time.time()))
   with LOCK: CACHE.update(data={'login':login,'repositories':repositories,'updatedAt':time.time()},error=None)
   if full and not RATE_LIMITED.is_set(): LAST_FULL=started
  except Exception as e:
